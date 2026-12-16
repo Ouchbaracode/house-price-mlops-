@@ -1,15 +1,15 @@
 # src/models/train.py
 """
-Model training module — with full MLflow experiment tracking.
+Model training module — with full MLflow experiment tracking (MLflow 3.x).
 
 What we log to MLflow in this version:
   - Parameters : model type, hyperparameters, data config, random seeds
   - Metrics    : MAE, RMSE, R² on the test set
   - Artifacts  : the trained model (sklearn flavor), feature importance plot,
                  the params.yaml snapshot for exact reproducibility
-  - Tags       : dataset info, pipeline stage metadata
+  - Tags       : dataset info, pipeline stage metadata, validation status
   - Signature  : input/output schema so MLflow can validate inference requests
-  - Model Registry: the model is registered and transitioned to 'Staging'
+  - Model Registry: the model is registered and given the 'challenger' alias
 
 Usage (standalone):
     python src/models/train.py
@@ -36,7 +36,7 @@ from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
 
-# ── Logging ───────────────────────────────────────────────────────────────────
+# ------- Logging ---------
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
@@ -45,13 +45,13 @@ logging.basicConfig(
 logger = logging.getLogger("models.train")
 
 
-# ── Config ────────────────────────────────────────────────────────────────────
+# ------- Config -------
 def load_params(params_path: str = "params.yaml") -> dict:
     with open(params_path, "r") as f:
         return yaml.safe_load(f)
 
 
-# ── Model factory ─────────────────────────────────────────────────────────────
+# ------- Model factory -------
 def get_model(params: dict):
     model_name = params["train"]["model"]
     random_state = params["train"]["random_state"]
@@ -78,7 +78,7 @@ def get_model(params: dict):
         raise ValueError(f"Unknown model type: '{model_name}'")
 
 
-# ── Evaluation ────────────────────────────────────────────────────────────────
+# ------- Evaluation -------
 def evaluate(model, X_test: pd.DataFrame, y_test: pd.Series) -> dict:
     y_pred = model.predict(X_test)
     metrics = {
@@ -95,7 +95,7 @@ def evaluate(model, X_test: pd.DataFrame, y_test: pd.Series) -> dict:
     return metrics
 
 
-# ── Artifact: feature importance plot ─────────────────────────────────────────
+# ------- Artifact: feature importance plot -------
 def plot_feature_importance(
     model, feature_names: list, output_path: str
 ) -> str | None:
@@ -120,14 +120,14 @@ def plot_feature_importance(
     return output_path
 
 
-# ── Metrics: save JSON for DVC ────────────────────────────────────────────────
+# ------- Metrics: save JSON for DVC -------
 def save_metrics(metrics: dict, output_path: str = "metrics.json") -> None:
     with open(output_path, "w") as f:
         json.dump({k: round(v, 4) for k, v in metrics.items()}, f, indent=2)
     logger.info(f"Metrics saved → {output_path}")
 
 
-# ── MLflow: full experiment run ───────────────────────────────────────────────
+# ------- MLflow: full experiment run -------
 def run_mlflow_experiment(
     model,
     model_hparams: dict,
@@ -153,11 +153,11 @@ def run_mlflow_experiment(
 
     mlflow.set_experiment(experiment_name)
 
-    with mlflow.start_run(run_name=f"{model_type}_run_1") as run:
+    with mlflow.start_run(run_name=f"{model_type}_run") as run:
         run_id = run.info.run_id
         logger.info(f"MLflow run started | experiment='{experiment_name}' | run_id={run_id}")
 
-        # ── 1. Log parameters ──────────────────────────────────────────────
+        # ------- 1. Log parameters -------
         mlflow.log_param("model_type", model_type)
         mlflow.log_param("test_size", params["data"]["test_size"])
         mlflow.log_param("random_state", params["train"]["random_state"])
@@ -168,16 +168,16 @@ def run_mlflow_experiment(
         for k, v in model_hparams.items():
             mlflow.log_param(k, v)
 
-        # ── 2. Log metrics ─────────────────────────────────────────────────
+        # ------- 2. Log metrics -------
         for name, value in metrics.items():
             mlflow.log_metric(name, value)
 
-        # ── 3. Log tags ────────────────────────────────────────────────────
+        # ------- 3. Log tags -------
         mlflow.set_tag("pipeline_stage", "train")
         mlflow.set_tag("dataset_rows", str(len(X_train) + len(X_test)))
         mlflow.set_tag("feature_columns", str(list(X_train.columns)))
 
-        # ── 4. Log model with signature ────────────────────────────────────
+        # ------- 4. Log model with signature -------
         signature = infer_signature(
             model_input=X_train,
             model_output=model.predict(X_train),
@@ -192,7 +192,7 @@ def run_mlflow_experiment(
         )
         logger.info("Model logged with signature and input example.")
 
-        # ── 5. Log feature importance plot (cross-platform temp dir) ───────
+        # ------- 5. Log feature importance plot (cross-platform temp dir) -------
         with tempfile.TemporaryDirectory() as tmpdir:
             plot_file = str(Path(tmpdir) / "feature_importance.png")
             plot_path = plot_feature_importance(
@@ -203,7 +203,7 @@ def run_mlflow_experiment(
             if plot_path:
                 mlflow.log_artifact(plot_path, artifact_path="plots")
 
-        # ── 6. Log the params.yaml snapshot ───────────────────────────────
+        # ------- 6. Log the params.yaml snapshot -------
         mlflow.log_artifact("params.yaml", artifact_path="config")
 
         logger.info(
@@ -215,37 +215,70 @@ def run_mlflow_experiment(
     return run_id
 
 
-# ── Model Registry: promote to Staging ───────────────────────────────────────
-def register_and_promote(run_id: str, params: dict) -> None:
+# ------- Model Registry: register as a 'challenger' candidate -------
+def register_as_challenger(run_id: str, params: dict) -> str:
+    """
+    Register the model version produced by this run and mark it as the
+    'challenger' — a candidate waiting to be compared against whatever
+    is currently the 'champion' (the model actually serving predictions).
+
+    This replaces the deprecated stage-based promotion
+    (`transition_model_version_stage(stage="Staging")`), which MLflow
+    began deprecating in 2.9 in favor of aliases + tags. Aliases are
+    mutable pointers — unique per model name — so there is never any
+    ambiguity about which version 'challenger' or 'champion' means,
+    even if ten people train ten models today.
+
+    This function only ASSIGNS the alias. It does NOT decide whether this
+    challenger is actually good enough to become champion — that decision
+    is made separately, by comparing metrics (see the CI/CD evaluation
+    gate in Chapter 9), so a bad run can never silently become champion
+    just because it finished training.
+    """
     tracking_uri = params["mlflow"]["tracking_uri"]
-    experiment_name = params["mlflow"]["experiment_name"]
+    model_name = params["mlflow"]["experiment_name"]
 
     client = MlflowClient(tracking_uri=tracking_uri)
 
-    # Filter specifically by run_id so concurrent runs don't collide
+    # Filter by run_id (not just name) so concurrent/rapid runs can never
+    # cause us to grab the wrong version — only the version WE just
+    # produced in THIS run qualifies.
     versions = client.search_model_versions(
-        f"name='{experiment_name}' and run_id='{run_id}'"
+        f"name='{model_name}' and run_id='{run_id}'"
     )
     latest = sorted(versions, key=lambda v: int(v.version))[-1]
 
     logger.info(
-        f"Registered model '{experiment_name}' | "
-        f"version={latest.version} | current_stage={latest.current_stage}"
+        f"Registered model '{model_name}' | version={latest.version}"
     )
 
-    client.transition_model_version_stage(
-        name=experiment_name,
+    # Assign the 'challenger' alias — a mutable pointer, not a fixed stage.
+    client.set_registered_model_alias(
+        name=model_name,
+        alias="challenger",
         version=latest.version,
-        stage="Staging",
-        archive_existing_versions=False,
     )
+
+    # Record audit/governance metadata as a tag, separate from the alias.
+    # The alias answers "which version do I load for X purpose?"
+    # The tag answers "what do we know about this version's quality?"
+    client.set_model_version_tag(
+        name=model_name,
+        version=latest.version,
+        key="validation_status",
+        value="pending_gate",
+    )
+
     logger.info(
-        f"Model v{latest.version} transitioned to 'Staging'. "
-        f"View registry at: {tracking_uri}/#/models/{experiment_name}"
+        f"Model v{latest.version} tagged '@challenger' "
+        f"(validation_status=pending_gate). "
+        f"View registry at: {tracking_uri}/#/models/{model_name}"
     )
 
+    return latest.version
 
-# ── Pipeline entry point ──────────────────────────────────────────────────────
+
+# ------- Pipeline entry point -------
 def main():
     params = load_params()
 
@@ -255,14 +288,14 @@ def main():
 
     Path(model_artifact_path).parent.mkdir(parents=True, exist_ok=True)
 
-    # ── Load data ─────────────────────────────────────────────────────────
+    # ------- Load data -------
     logger.info(f"Loading features from {features_path}")
     df = pd.read_csv(features_path)
 
     X = df.drop(columns=[target_col])
     y = df[target_col]
 
-    # ── Split ─────────────────────────────────────────────────────────────
+    # ------- Split -------
     X_train, X_test, y_train, y_test = train_test_split(
         X, y,
         test_size=params["data"]["test_size"],
@@ -270,15 +303,15 @@ def main():
     )
     logger.info(f"Train: {len(X_train)} rows | Test: {len(X_test)} rows")
 
-    # ── Train ─────────────────────────────────────────────────────────────
+    # ------- Train -------
     model, hparams = get_model(params)
     model.fit(X_train, y_train)
     logger.info("Training complete.")
 
-    # ── Evaluate ──────────────────────────────────────────────────────────
+    # ------- Evaluate -------
     metrics = evaluate(model, X_test, y_test)
 
-    # ── Log to MLflow ─────────────────────────────────────────────────────
+    # ------- Log to MLflow -------
     run_id = run_mlflow_experiment(
         model=model,
         model_hparams=hparams,
@@ -290,14 +323,14 @@ def main():
         params=params,
     )
 
-    # ── Register in Model Registry ────────────────────────────────────────
-    register_and_promote(run_id, params)
+    # ------- Register as a challenger candidate -------
+    register_as_challenger(run_id, params)
 
-    # ── Save locally for DVC + API ────────────────────────────────────────
+    # ------- Save locally for DVC + API -------
     joblib.dump(model, model_artifact_path)
     logger.info(f"Model artifact saved → {model_artifact_path}")
 
-    # ── Save metrics for DVC ──────────────────────────────────────────────
+    # ------- Save metrics for DVC -------
     save_metrics(metrics)
     logger.info("Training pipeline complete.")
 
