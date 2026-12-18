@@ -153,7 +153,7 @@ def run_mlflow_experiment(
 
     mlflow.set_experiment(experiment_name)
 
-    with mlflow.start_run(run_name=f"{model_type}_run") as run:
+    with mlflow.start_run(run_name=f"{model_type}_run_v1") as run:
         run_id = run.info.run_id
         logger.info(f"MLflow run started | experiment='{experiment_name}' | run_id={run_id}")
 

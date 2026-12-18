@@ -1,22 +1,28 @@
-
+# docker-compose.yml
+#
 # Run a production-grade MLflow tracking server with:
 #   - PostgreSQL: stores experiment metadata (runs, params, metrics)
-#   - MinIO: S3-Compatible object storage for model artifacts
+#   - Silo: an S3-compatible object store for model artifacts
 #   - MLflow server: the tracking API and UI
-
+#
 # Why not the default sqlite + local filesystem?
 # SQLite has write-lock issues with concurrent runs (CI/CD + local dev
 # both logging simultaneously). The local filesystem is not accessible
-# to remote machines. PostgreSQL + MinIO solve both problems and mirror
+# to remote machines. PostgreSQL + Silo solve both problems and mirror
 # exactly what a cloud deployment looks like.
-
-# Start:   docker compose up -d
+#
+# A note on "Silo": this project originally used MinIO here. MinIO,
+# Inc. withdrew the free community-edition Docker images in late 2025
+# and deleted the `minio/minio` image from Docker Hub entirely in
+# September 2026. Silo (`pgsty/silo`) is a community-maintained,
+# drop-in-compatible fork: same S3 API, same MINIO_* environment
+# variables, same on-disk format — only the image name changes.
+#
+# Start:   docker compose up -d --build
 # Stop:    docker compose down
 # Logs:    docker compose logs -f mlflow
 # UI:      http://localhost:5000
-# MinIO:   http://localhost:9001  (admin / minioadmin)
-
-version: "3.8"
+# Silo:    http://localhost:9001  (admin / minioadmin)
 
 services:
 
@@ -39,7 +45,7 @@ services:
       retries: 5
     restart: unless-stopped
 
-  # ── Silo (MinIO fork): S3-compatible artifact store ─────────────────────
+  # ── Silo: S3-compatible artifact store (MinIO-compatible fork) ──────────
   minio:
     image: pgsty/silo:latest
     container_name: mlflow-minio
@@ -59,8 +65,12 @@ services:
       retries: 5
     restart: unless-stopped
 
-  # ── Bucket initializer ──────────────────────────────────────────────────
-  # Uses the mc alias bundled inside pgsty/silo (no separate mc image needed)
+  # ── Bucket initializer ───────────────────────────────────────────────────
+  # One-shot container: creates the 'mlflow' bucket, then exits.
+  # The server does not auto-create buckets, so this replaces the manual
+  # step of clicking "Create Bucket" in the web console. Silo ships its
+  # mc-compatible client as `mcli` (with an `mc` alias), so the same
+  # commands used with MinIO still work unchanged.
   minio-init:
     image: pgsty/silo:latest
     container_name: mlflow-minio-init
@@ -78,27 +88,29 @@ services:
 
   # ── MLflow tracking server ───────────────────────────────────────────────
   mlflow:
-    image: ghcr.io/mlflow/mlflow:v3.18.1
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    image: house-price-mlflow:3.18.1
     container_name: mlflow-server
     depends_on:
       postgres:
         condition: service_healthy
       minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     environment:
       MLFLOW_S3_ENDPOINT_URL: http://minio:9000
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
     command: >
-      /bin/sh -c "
-      pip install --no-cache-dir 'psycopg[binary]' boto3 &&
       mlflow server
       --host 0.0.0.0
       --port 5000
       --backend-store-uri postgresql://mlflow:mlflow@postgres:5432/mlflow
       --artifacts-destination s3://mlflow/artifacts
       --serve-artifacts
-      "
     ports:
       - "5000:5000"
     healthcheck:
