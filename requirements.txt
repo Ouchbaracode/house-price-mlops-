@@ -1,5 +1,5 @@
 # ------- Data processing --------
-pandas==2.2.2
+pandas==2.2.3
 numpy
 
 # -------- Machine learning --------
@@ -11,7 +11,7 @@ boto3
 
 # -------- Data & model versioning --------
 dvc
-dvc-s3       # DVC remote backend (we'll use an S3-compatible local store)
+dvc-s3
 
 # -------- Model monitoring --------
 evidently
@@ -23,13 +23,13 @@ pydantic
 
 # -------- Streamlit dashboard --------
 streamlit
-requests     # Streamlit app calls the FastAPI backend
+requests
 
 # -------- Testing -------
 pytest
-httpx        # Required by FastAPI's TestClient
+httpx
 
 # ------- Utilities ---------
-pyyaml          # Reading params.yaml
-joblib          # Saving/loading sklearn objects
-python-dotenv   # Loading .env files
+pyyaml
+joblib
+python-dotenv
